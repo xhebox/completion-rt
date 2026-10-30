@@ -1,18 +1,17 @@
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use super::Op;
+use super::{Config, Driver, IoVec, IoVecs, Op, Response, Waker, WakerInner};
 use crate::desc::{BorrowedDescriptor, OwnedDescriptor, OwnedSocket};
 use crate::error::{Error, Result};
 use io_uring::{EnterFlags, IoUring, cqueue, opcode, squeue, types};
 use rustix::io::Errno;
 use slotmap::{DefaultKey, Key, KeyData, SlotMap};
 use socket2::SockAddr;
-
-use super::{Config, Driver, Response, Waker, WakerInner};
 
 const MIN_RING_ENTRIES: u32 = 2;
 
@@ -77,17 +76,86 @@ pub struct Uring<T = ()> {
 	sqpoll: bool,
 }
 
-// SAFETY: the ring owns its queue memory, and every buffer a queued request
-// names is boxed or a `Vec` on the heap whose address does not change when the
-// ring moves: handing the ring to another thread hands it the same addresses.
+// SAFETY: the ring owns its queue memory, and every auxiliary structure a
+// queued request names lives in a heap allocation owned via raw pointer whose
+// address does not change when the ring or `SlotMap` moves.
 unsafe impl<T: Send> Send for Uring<T> {}
+
+/// Heap-pinned `msghdr` and `iovec` slice kept stable until a `RecvMsg` or
+/// `SendMsg` SQE completes.
+struct MsgHdr {
+	hdr: libc::msghdr,
+	bufs: NonNull<[IoVec]>,
+}
+
+impl Drop for MsgHdr {
+	fn drop(&mut self) {
+		// SAFETY: `self.bufs` came from `Box::into_raw` in `MsgHdr::new`.
+		unsafe { drop(Box::from_raw(self.bufs.as_ptr())) };
+	}
+}
+
+impl MsgHdr {
+	fn new(bufs: IoVecs) -> NonNull<MsgHdr> {
+		let len = bufs.len();
+		let raw_bufs = Box::into_raw(bufs.into_boxed_slice());
+		let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+		hdr.msg_iov = (raw_bufs as *mut IoVec).cast::<libc::iovec>();
+		hdr.msg_iovlen = len as _;
+		let raw = Box::into_raw(Box::new(MsgHdr {
+			hdr,
+			// SAFETY: `Box::into_raw` is always non-null.
+			bufs: unsafe { NonNull::new_unchecked(raw_bufs) },
+		}));
+		// SAFETY: `Box::into_raw` is always non-null.
+		unsafe { NonNull::new_unchecked(raw) }
+	}
+}
+
+/// Heap state an in-flight SQE points into until its completion arrives.
+///
+/// Stored as raw pointers from `Box::into_raw` so moving `Active` into or
+/// within `SlotMap` never retags a `Box` whose address was already handed to
+/// the kernel.
+enum KeepAlive {
+	None,
+	Addr(NonNull<SockAddr>),
+	IoVecs(NonNull<[IoVec]>),
+	Msg(NonNull<MsgHdr>),
+}
+
+// SAFETY: each variant exclusively owns a heap allocation whose address stays
+// fixed across thread transfers.
+unsafe impl Send for KeepAlive {}
+
+impl Drop for KeepAlive {
+	fn drop(&mut self) {
+		// SAFETY: each pointer came from `Box::into_raw` and is dropped once.
+		unsafe {
+			match *self {
+				KeepAlive::None => {}
+				KeepAlive::Addr(ptr) => drop(Box::from_raw(ptr.as_ptr())),
+				KeepAlive::IoVecs(ptr) => drop(Box::from_raw(ptr.as_ptr())),
+				KeepAlive::Msg(ptr) => drop(Box::from_raw(ptr.as_ptr())),
+			}
+		}
+	}
+}
+
+/// Pins `bufs` in a heap slice whose address stays stable until `KeepAlive` drops.
+fn pin_iovecs(bufs: IoVecs) -> (*mut libc::iovec, u32, KeepAlive) {
+	let len = bufs.len() as u32;
+	// SAFETY: `Box::into_raw` is always non-null.
+	let raw = unsafe { NonNull::new_unchecked(Box::into_raw(bufs.into_boxed_slice())) };
+	let iov = (raw.as_ptr() as *mut IoVec).cast::<libc::iovec>();
+	(iov, len, KeepAlive::IoVecs(raw))
+}
 
 /// What the kernel still holds for one operation, and what its completion
 /// reports, kept until the completion arrives.
 struct Active<T> {
-	/// The address a connect names. The kernel reads it when the request runs,
-	/// so it lives in a box of its own until the completion arrives.
-	_addr: Option<Box<SockAddr>>,
+	/// Auxiliary heap state the SQE points into until completion.
+	_keep: KeepAlive,
 	/// What the completion reports.
 	kind: Kind,
 	/// The caller's data, handed back with the completion.
@@ -99,7 +167,15 @@ impl<T> Active<T> {
 	/// kernel to hold beyond the request itself.
 	fn new(kind: Kind, data: T) -> Active<T> {
 		Active {
-			_addr: None,
+			_keep: KeepAlive::None,
+			kind,
+			data,
+		}
+	}
+
+	fn with_keep(kind: Kind, data: T, keep: KeepAlive) -> Active<T> {
+		Active {
+			_keep: keep,
 			kind,
 			data,
 		}
@@ -414,19 +490,35 @@ impl<T> Uring<T> {
 	fn prepare(&mut self, fd: BorrowedDescriptor<'_>, op: Op, data: T) -> Result<u64> {
 		let raw = types::Fd(fd.as_raw_fd());
 		match op {
-			Op::Read { offset, buf } => {
+			Op::Read { offset, mut bufs } => {
 				let offset = offset.unwrap_or(CURRENT_POSITION);
-				let request = opcode::Read::new(raw, buf.ptr, capped(buf.len))
-					.offset(offset)
-					.build();
-				self.queue(request, Active::new(Kind::Count, data), None)
+				bufs.normalize();
+				if let [buf] = &*bufs {
+					let request = opcode::Read::new(raw, buf.ptr, capped(buf.len))
+						.offset(offset)
+						.build();
+					self.queue(request, Active::new(Kind::Count, data), None)
+				} else {
+					let (iov, len, keep) = pin_iovecs(bufs);
+					let request = opcode::Readv::new(raw, iov, len).offset(offset).build();
+					self.queue(request, Active::with_keep(Kind::Count, data, keep), None)
+				}
 			}
-			Op::Write { offset, buf } => {
+			Op::Write { offset, mut bufs } => {
 				let offset = offset.unwrap_or(CURRENT_POSITION);
-				let request = opcode::Write::new(raw, buf.ptr.cast_const(), capped(buf.len))
-					.offset(offset)
-					.build();
-				self.queue(request, Active::new(Kind::Count, data), None)
+				bufs.normalize();
+				if let [buf] = &*bufs {
+					let request = opcode::Write::new(raw, buf.ptr.cast_const(), capped(buf.len))
+						.offset(offset)
+						.build();
+					self.queue(request, Active::new(Kind::Count, data), None)
+				} else {
+					let (iov, len, keep) = pin_iovecs(bufs);
+					let request = opcode::Writev::new(raw, iov.cast_const(), len)
+						.offset(offset)
+						.build();
+					self.queue(request, Active::with_keep(Kind::Count, data, keep), None)
+				}
 			}
 			Op::Fsync => {
 				self.refuse_unpollable("fsync")?;
@@ -468,27 +560,58 @@ impl<T> Uring<T> {
 					.build();
 				self.queue(request, Active::new(Kind::Accepted, data), None)
 			}
-			Op::Recv { buf } => {
-				let request = opcode::Recv::new(raw, buf.ptr, capped(buf.len)).build();
-				self.queue(request, Active::new(Kind::Count, data), None)
+			Op::Recv { mut bufs } => {
+				bufs.normalize();
+				if let [buf] = &*bufs {
+					let request = opcode::Recv::new(raw, buf.ptr, capped(buf.len)).build();
+					self.queue(request, Active::new(Kind::Count, data), None)
+				} else {
+					let msg = MsgHdr::new(bufs);
+					// SAFETY: `msg` owns a live heap `MsgHdr` until `KeepAlive` drops.
+					let hdr = unsafe { &raw mut (*msg.as_ptr()).hdr };
+					let request = opcode::RecvMsg::new(raw, hdr).build();
+					self.queue(
+						request,
+						Active::with_keep(Kind::Count, data, KeepAlive::Msg(msg)),
+						None,
+					)
+				}
 			}
-			Op::Send { buf } => {
-				let request = opcode::Send::new(raw, buf.ptr, capped(buf.len)).build();
-				self.queue(request, Active::new(Kind::Count, data), None)
+			Op::Send { mut bufs } => {
+				bufs.normalize();
+				if let [buf] = &*bufs {
+					let request = opcode::Send::new(raw, buf.ptr, capped(buf.len)).build();
+					self.queue(request, Active::new(Kind::Count, data), None)
+				} else {
+					let msg = MsgHdr::new(bufs);
+					// SAFETY: `msg` owns a live heap `MsgHdr` until `KeepAlive` drops.
+					let hdr = unsafe { &raw const (*msg.as_ptr()).hdr };
+					let request = opcode::SendMsg::new(raw, hdr).build();
+					self.queue(
+						request,
+						Active::with_keep(Kind::Count, data, KeepAlive::Msg(msg)),
+						None,
+					)
+				}
 			}
 			Op::Connect { addr } => {
 				self.refuse_unpollable("connect")?;
 				// The kernel reads the address the request points at when it runs,
-				// so the address moves into a box whose address stays put until the
-				// completion.
-				let addr = Box::new(addr);
-				let request = opcode::Connect::new(raw, addr.as_ptr().cast(), addr.len()).build();
+				// so the address moves into a raw heap allocation whose address
+				// stays put without `Box` retagging until completion.
+				// SAFETY: `Box::into_raw` is always non-null.
+				let raw_addr = unsafe { NonNull::new_unchecked(Box::into_raw(Box::new(addr))) };
+				// SAFETY: `raw_addr` points at the just-allocated `SockAddr`.
+				let (ptr, len) = unsafe {
+					(
+						(*raw_addr.as_ptr()).as_ptr().cast(),
+						(*raw_addr.as_ptr()).len(),
+					)
+				};
+				let request = opcode::Connect::new(raw, ptr, len).build();
 				self.queue(
 					request,
-					Active {
-						_addr: Some(addr),
-						..Active::new(Kind::Done, data)
-					},
+					Active::with_keep(Kind::Done, data, KeepAlive::Addr(raw_addr)),
 					None,
 				)
 			}

@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use polling::{Event as Ready, PollMode, Poller};
 use socket2::SockRef;
 
-use super::{IoVec, Kind, MAX_TRANSFER, Progress, SyncFlush, Transfer, counted};
+use super::{FileOp, IoVec, Progress, SyncFlush, Transfer, counted};
 use crate::backend::Response;
 use crate::desc::BorrowedDescriptor;
 
@@ -127,32 +127,37 @@ fn regular(raw: Raw) -> bool {
 }
 
 /// Runs a file call on the pool.
-pub(super) fn run_file(
-	raw: Raw,
-	fdoff: u64,
-	kind: Kind,
-	buffer: Option<IoVec>,
-) -> io::Result<Response> {
+pub(super) fn run_file(raw: Raw, op: &FileOp) -> io::Result<Response> {
 	let fd = unsafe { BorrowedFd::borrow_raw(raw) };
-	match kind {
-		Kind::Fsync => rustix::fs::fsync(fd)
+	match op {
+		FileOp::Fsync => rustix::fs::fsync(fd)
 			.map(|()| Response::Done)
 			.map_err(io::Error::from),
-		Kind::Flush => flush(fd).map(|()| Response::Done),
-		Kind::Allocate { offset, len } => allocate(fd, offset, len).map(|()| Response::Done),
-		Kind::Punch { offset, len } => punch(fd, offset, len).map(|()| Response::Done),
-		Kind::Read | Kind::Write => {
-			let Some(buffer) = buffer else {
-				return Ok(Response::Count(0));
-			};
-			let (ptr, len) = (buffer.ptr, buffer.len.min(MAX_TRANSFER));
-			// SAFETY: the reactor holds the memory behind this pointer until the job lands; the syscall copies through its pointer without forming a Rust reference.
-			let offset = fdoff as libc::off_t;
+		FileOp::Flush => flush(fd).map(|()| Response::Done),
+		FileOp::Allocate { offset, len } => allocate(fd, *offset, *len).map(|()| Response::Done),
+		FileOp::Punch { offset, len } => punch(fd, *offset, *len).map(|()| Response::Done),
+		FileOp::Read { offset, bufs } => {
+			let iov = bufs.as_ptr().cast::<libc::iovec>();
+			let cnt = bufs.len() as libc::c_int;
+			// SAFETY: `IoVec` matches `libc::iovec` in layout, and the reactor
+			// holds all underlying memory alive until the job lands.
 			count(unsafe {
-				match kind {
-					Kind::Read => libc::pread(fd.as_raw_fd(), ptr.cast(), len, offset),
-					Kind::Write => libc::pwrite(fd.as_raw_fd(), ptr.cast(), len, offset),
-					_ => unreachable!("handled above"),
+				match offset {
+					Some(off) => libc::preadv(fd.as_raw_fd(), iov, cnt, *off as libc::off_t),
+					None => libc::readv(fd.as_raw_fd(), iov, cnt),
+				}
+			})
+			.map(Response::Count)
+		}
+		FileOp::Write { offset, bufs } => {
+			let iov = bufs.as_ptr().cast::<libc::iovec>();
+			let cnt = bufs.len() as libc::c_int;
+			// SAFETY: `IoVec` matches `libc::iovec` in layout, and the reactor
+			// holds all underlying memory alive until the job lands.
+			count(unsafe {
+				match offset {
+					Some(off) => libc::pwritev(fd.as_raw_fd(), iov, cnt, *off as libc::off_t),
+					None => libc::writev(fd.as_raw_fd(), iov, cnt),
 				}
 			})
 			.map(Response::Count)
@@ -320,45 +325,43 @@ fn count(result: libc::ssize_t) -> io::Result<usize> {
 	}
 }
 
-/// Reads into the one buffer `buffer` names, on a watched descriptor.
+/// Reads into `bufs`, on a watched descriptor.
 ///
-/// A watched descriptor here may be a pipe, which only `read`/`write` take; a
-/// socket takes them too, where Windows has only `recv`/`send`.
-pub(super) fn read(fd: Raw, buffer: Option<IoVec>) -> io::Result<Progress> {
-	let Some(buffer) = buffer else {
-		return Ok(Progress::Done(Response::Count(0)));
-	};
-	let (ptr, len) = (buffer.ptr, buffer.len.min(MAX_TRANSFER));
-	// SAFETY: the reactor holds the memory behind `ptr` until the operation
-	// lands; the syscall copies through the raw pointer without forming a Rust
-	// reference.
-	counted(count(unsafe { libc::read(fd, ptr.cast(), len) }))
+/// A watched descriptor here may be a pipe, which only `readv` takes; a socket
+/// takes it too, where Windows has only `WSARecv`/`WSASend`.
+pub(super) fn read(fd: Raw, bufs: &[IoVec]) -> io::Result<Progress> {
+	let iov = bufs.as_ptr().cast::<libc::iovec>();
+	let cnt = bufs.len() as libc::c_int;
+	// SAFETY: `IoVec` matches `libc::iovec` in layout, and the reactor holds
+	// the underlying buffers alive until the operation lands.
+	counted(count(unsafe { libc::readv(fd, iov, cnt) }))
 }
 
-/// Writes from the one buffer `buffer` names, on a watched descriptor.
-pub(super) fn write(fd: Raw, buffer: Option<IoVec>) -> io::Result<Progress> {
-	let Some(buffer) = buffer else {
-		return Ok(Progress::Done(Response::Count(0)));
-	};
-	let (ptr, len) = (buffer.ptr, buffer.len.min(MAX_TRANSFER));
-	// SAFETY: the reactor holds the memory behind `ptr` until the operation
-	// lands; the syscall reads through the raw pointer without forming a Rust
-	// reference.
-	counted(count(unsafe { libc::write(fd, ptr.cast(), len) }))
+/// Writes from `bufs`, on a watched descriptor.
+pub(super) fn write(fd: Raw, bufs: &[IoVec]) -> io::Result<Progress> {
+	let iov = bufs.as_ptr().cast::<libc::iovec>();
+	let cnt = bufs.len() as libc::c_int;
+	// SAFETY: `IoVec` matches `libc::iovec` in layout, and the reactor holds
+	// the underlying buffers alive until the operation lands.
+	counted(count(unsafe { libc::writev(fd, iov, cnt) }))
 }
 
-/// Receives into `ptr..ptr + len` on a watched socket.
-pub(super) fn recv(fd: Raw, ptr: *mut u8, len: usize) -> io::Result<Progress> {
-	// SAFETY: the reactor holds the memory behind `ptr` until the operation
-	// lands; the syscall copies through the raw pointer without forming a Rust
-	// reference.
-	counted(count(unsafe { libc::recv(fd, ptr.cast(), len, 0) }))
+/// Receives into `bufs` on a watched socket.
+pub(super) fn recv(fd: Raw, bufs: &[IoVec]) -> io::Result<Progress> {
+	let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+	hdr.msg_iov = bufs.as_ptr().cast_mut().cast::<libc::iovec>();
+	hdr.msg_iovlen = bufs.len() as _;
+	// SAFETY: `hdr.msg_iov` points at `bufs`, whose underlying memory stays
+	// alive until the operation lands.
+	counted(count(unsafe { libc::recvmsg(fd, &mut hdr, 0) }))
 }
 
-/// Sends from `ptr..ptr + len` on a watched socket.
-pub(super) fn send(fd: Raw, ptr: *mut u8, len: usize) -> io::Result<Progress> {
-	// SAFETY: the reactor holds the memory behind `ptr` until the operation
-	// lands; the syscall reads through the raw pointer without forming a Rust
-	// reference.
-	counted(count(unsafe { libc::send(fd, ptr.cast(), len, 0) }))
+/// Sends from `bufs` on a watched socket.
+pub(super) fn send(fd: Raw, bufs: &[IoVec]) -> io::Result<Progress> {
+	let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
+	hdr.msg_iov = bufs.as_ptr().cast_mut().cast::<libc::iovec>();
+	hdr.msg_iovlen = bufs.len() as _;
+	// SAFETY: `hdr.msg_iov` points at `bufs`, whose underlying memory stays
+	// alive until the operation lands.
+	counted(count(unsafe { libc::sendmsg(fd, &hdr, 0) }))
 }

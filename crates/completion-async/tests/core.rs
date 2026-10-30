@@ -1,9 +1,6 @@
-//! End-to-end core tests against the real backend: completions land, a
-//! submission keeps its buffers alive, and a cancelled operation still lands.
-//!
-//! The async surface drives the reactor through the thread's runtime: `block_on`
-//! both polls the operation and drives the backend under it. The reactor's own mechanics, such as the poll timeout, live in the
-//! low crate's tests.
+//! End-to-end core tests against the real backend: completions land, an
+//! operation keeps its descriptor and buffers alive, and the portable backend
+//! serves files and sockets alongside the target's native backend.
 mod common;
 
 #[cfg(target_os = "linux")]
@@ -146,8 +143,9 @@ fn many_transfers_all_complete() {
 }
 
 /// A socket op waits for data even when the descriptor says not to block:
-/// the backend arms the readiness itself, so a device can keep a non-blocking
-/// socket (a connect still needs one) and still transfer through the engine.
+/// the backend arms the readiness itself, so a caller can keep a non-blocking
+/// socket (a connect still needs one) and still wait for data through the
+/// backend.
 /// The completion is the bytes one call moved — four here, of the eight the
 /// buffer has room for; a caller that wants the eight loops over
 /// [`StreamSocket::recv_exact`].

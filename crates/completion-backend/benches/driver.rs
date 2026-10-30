@@ -131,7 +131,7 @@ fn bench_read_at(bencher: Bencher, kind: BackendKind, depth: usize) {
 						file.as_descriptor(),
 						Op::Read {
 							offset: Some(offset),
-							buf,
+							bufs: buf.into(),
 						},
 						(),
 					)

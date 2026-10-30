@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use slotmap::{DefaultKey, Key, KeyData, SlotMap};
+use smallvec::SmallVec;
 use socket2::SockAddr;
 use windows_sys::Win32::Foundation::{
 	ERROR_INVALID_PARAMETER, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
@@ -557,24 +558,44 @@ impl<T> Iocp<T> {
 		Ok(key.data().as_ffi())
 	}
 
-	fn transfer(&mut self, socket: SOCKET, buf: IoVec, send: bool, data: T) -> Result<u64> {
+	fn transfer(&mut self, socket: SOCKET, bufs: &[IoVec], send: bool, data: T) -> Result<u64> {
 		self.associate(socket as HANDLE)?;
-		// The `WSABUF` only has to outlive the call: an overlapped `WSASend` or
-		// `WSARecv` copies it, and keeps only the buffer it names.
-		let wsabuf = WSABUF {
-			len: capped(buf.len),
-			buf: buf.ptr,
-		};
+		// An overlapped `WSASend` or `WSARecv` copies the `WSABUF` descriptors
+		// during the call and keeps only the byte buffers they point at.
+		let wsabufs: SmallVec<[WSABUF; 8]> = bufs
+			.iter()
+			.map(|buf| WSABUF {
+				len: capped(buf.len),
+				buf: buf.ptr,
+			})
+			.collect();
 		let (key, ov_ptr) = self.enqueue(socket as HANDLE, 0, None, true, data);
 		let mut moved: u32 = 0;
 		let mut flags: u32 = 0;
-		// SAFETY: standard Winsock calls; `wsabuf`, `flags` and `ov_ptr` outlive
-		// the call, and the kernel writes into them only until the completion.
+		// SAFETY: standard Winsock calls; `wsabufs`, `flags` and `ov_ptr`
+		// outlive the call, and the kernel writes into them only until the
+		// completion.
 		let failed = unsafe {
 			if send {
-				WSASend(socket, &wsabuf, 1, &mut moved, 0, ov_ptr, None)
+				WSASend(
+					socket,
+					wsabufs.as_ptr(),
+					wsabufs.len() as u32,
+					&mut moved,
+					0,
+					ov_ptr,
+					None,
+				)
 			} else {
-				WSARecv(socket, &wsabuf, 1, &mut moved, &mut flags, ov_ptr, None)
+				WSARecv(
+					socket,
+					wsabufs.as_ptr(),
+					wsabufs.len() as u32,
+					&mut moved,
+					&mut flags,
+					ov_ptr,
+					None,
+				)
 			}
 		};
 		if failed != 0 {
@@ -587,21 +608,23 @@ impl<T> Iocp<T> {
 	}
 
 	/// Routes a byte transfer by what the descriptor is: a stream socket takes
-	/// `recv`/`send`, and a handle — or a transfer that names an offset — takes
-	/// `ReadFile`/`WriteFile`.
+	/// `WSARecv`/`WSASend`, and a handle — or a transfer naming an offset — takes
+	/// `ReadFile`/`WriteFile`. Win32 file/pipe handles have no general unaligned
+	/// scatter/gather call, so multi-segment handle transfers issue the first
+	/// segment as a valid short transfer.
 	fn read_or_write(
 		&mut self,
 		fd: BorrowedDescriptor<'_>,
 		read: bool,
-		buf: IoVec,
+		bufs: &[IoVec],
 		offset: Option<u64>,
 		data: T,
 	) -> Result<u64> {
 		match (offset, fd) {
 			(None, BorrowedDescriptor::Socket(socket)) => {
-				self.transfer(socket.as_raw_socket() as SOCKET, buf, !read, data)
+				self.transfer(socket.as_raw_socket() as SOCKET, bufs, !read, data)
 			}
-			(offset, fd) => self.issue(as_handle(fd)?, read, buf, offset.unwrap_or(0), data),
+			(offset, fd) => self.issue(as_handle(fd)?, read, bufs[0], offset.unwrap_or(0), data),
 		}
 	}
 
@@ -927,8 +950,14 @@ fn base_socket(socket: SOCKET) -> SOCKET {
 impl<T> Driver<T> for Iocp<T> {
 	fn submit(&mut self, fd: BorrowedDescriptor<'_>, op: Op, data: T) -> Result<u64> {
 		match op {
-			Op::Read { offset, buf } => self.read_or_write(fd, true, buf, offset, data),
-			Op::Write { offset, buf } => self.read_or_write(fd, false, buf, offset, data),
+			Op::Read { offset, mut bufs } => {
+				bufs.normalize();
+				self.read_or_write(fd, true, &bufs, offset, data)
+			}
+			Op::Write { offset, mut bufs } => {
+				bufs.normalize();
+				self.read_or_write(fd, false, &bufs, offset, data)
+			}
 			Op::Fsync => Ok(self.in_thread(
 				as_handle(fd)?,
 				|handle| {
@@ -950,8 +979,14 @@ impl<T> Driver<T> for Iocp<T> {
 			Op::Punch { offset, len } => self
 				.punch(as_handle(fd)?, offset, len, data)
 				.map_err(Error::from),
-			Op::Recv { buf } => self.transfer(as_socket(fd)?, buf, false, data),
-			Op::Send { buf } => self.transfer(as_socket(fd)?, buf, true, data),
+			Op::Recv { mut bufs } => {
+				bufs.normalize();
+				self.transfer(as_socket(fd)?, &bufs, false, data)
+			}
+			Op::Send { mut bufs } => {
+				bufs.normalize();
+				self.transfer(as_socket(fd)?, &bufs, true, data)
+			}
 			Op::Accept => self.accept(as_socket(fd)?, data).map_err(Error::from),
 			Op::Connect { addr } => self
 				.connect(as_socket(fd)?, &addr, data)

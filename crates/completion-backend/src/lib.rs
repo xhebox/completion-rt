@@ -26,6 +26,6 @@ mod backend;
 mod desc;
 mod error;
 
-pub use backend::{Backend, BackendKind, Config, IoVec, Op, Response, Waker};
+pub use backend::{Backend, BackendKind, Config, IoVec, IoVecs, Op, Response, Waker};
 pub use desc::{AsDescriptor, BorrowedDescriptor, OwnedDescriptor, OwnedSocket};
 pub use error::{Error, ErrorKind, Result};

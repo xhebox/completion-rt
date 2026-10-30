@@ -1,7 +1,9 @@
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
 use enum_dispatch::enum_dispatch;
+use smallvec::SmallVec;
 use socket2::SockAddr;
 
 use crate::desc::{BorrowedDescriptor, OwnedSocket};
@@ -42,6 +44,7 @@ impl Default for Config {
 }
 
 /// Resolved pointer and length for a byte transfer.
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct IoVec {
 	/// Pointer to the first byte of the range.
@@ -54,12 +57,135 @@ pub struct IoVec {
 // the duration of an I/O operation.
 unsafe impl Send for IoVec {}
 
+#[cfg(unix)]
+const _: () = {
+	assert!(size_of::<IoVec>() == size_of::<libc::iovec>());
+	assert!(align_of::<IoVec>() == align_of::<libc::iovec>());
+	assert!(std::mem::offset_of!(IoVec, ptr) == std::mem::offset_of!(libc::iovec, iov_base));
+	assert!(std::mem::offset_of!(IoVec, len) == std::mem::offset_of!(libc::iovec, iov_len));
+};
+
+/// Inline-optimized list of [`IoVec`] segments for I/O transfers.
+///
+/// Stores up to four segments inline without heap allocation.
+#[derive(Clone, Debug, Default)]
+pub struct IoVecs(SmallVec<[IoVec; 4]>);
+
+impl IoVecs {
+	/// Maximum number of segments a single vectored system call accepts (`UIO_MAXIOV`).
+	pub const MAX_SEGMENTS: usize = 1024;
+
+	/// Maximum total byte count a single system call accepts: unix vectored
+	/// calls fail with `EINVAL` when the byte sum overflows `ssize_t` (or
+	/// `i32::MAX` on some platforms), and Winsock's `WSABUF` total count is a
+	/// 32-bit `DWORD`.
+	pub const MAX_BYTES: usize = i32::MAX as usize;
+
+	/// Creates an empty segment list.
+	pub fn new() -> Self {
+		Self(SmallVec::new())
+	}
+
+	/// Creates an empty segment list with capacity for at least `capacity` segments.
+	pub fn with_capacity(capacity: usize) -> Self {
+		Self(SmallVec::with_capacity(capacity))
+	}
+
+	/// Appends a segment to the back of the list.
+	pub fn push(&mut self, iov: IoVec) {
+		self.0.push(iov);
+	}
+
+	/// Drops empty segments and caps the list in place to [`Self::MAX_SEGMENTS`]
+	/// segments and [`Self::MAX_BYTES`] total bytes so no platform rejects it
+	/// with `EINVAL`. Always leaves at least one [`IoVec`].
+	pub(super) fn normalize(&mut self) {
+		if let [buf] = self.0.as_mut_slice() {
+			if buf.len == 0 {
+				buf.ptr = std::ptr::NonNull::dangling().as_ptr();
+			} else if buf.len > Self::MAX_BYTES {
+				buf.len = Self::MAX_BYTES;
+			}
+			return;
+		}
+		self.0.retain(|buf| buf.len > 0);
+		if self.0.is_empty() {
+			self.0.push(IoVec {
+				ptr: std::ptr::NonNull::dangling().as_ptr(),
+				len: 0,
+			});
+			return;
+		}
+		if self.0.len() > Self::MAX_SEGMENTS {
+			self.0.truncate(Self::MAX_SEGMENTS);
+		}
+		let mut remaining = Self::MAX_BYTES;
+		let mut keep = 0;
+		for buf in &mut self.0 {
+			if remaining == 0 {
+				break;
+			}
+			if buf.len > remaining {
+				buf.len = remaining;
+			}
+			remaining -= buf.len;
+			keep += 1;
+		}
+		self.0.truncate(keep);
+	}
+
+	#[cfg(target_os = "linux")]
+	pub(super) fn into_boxed_slice(self) -> Box<[IoVec]> {
+		self.0.into_boxed_slice()
+	}
+}
+
+impl Deref for IoVecs {
+	type Target = [IoVec];
+
+	fn deref(&self) -> &[IoVec] {
+		&self.0
+	}
+}
+
+impl From<IoVec> for IoVecs {
+	fn from(iov: IoVec) -> Self {
+		let mut out = SmallVec::new();
+		out.push(iov);
+		Self(out)
+	}
+}
+
+impl<const N: usize> From<[IoVec; N]> for IoVecs {
+	fn from(arr: [IoVec; N]) -> Self {
+		Self(SmallVec::from_slice(&arr))
+	}
+}
+
+impl From<&[IoVec]> for IoVecs {
+	fn from(slice: &[IoVec]) -> Self {
+		Self(SmallVec::from_slice(slice))
+	}
+}
+
+impl From<Vec<IoVec>> for IoVecs {
+	fn from(vec: Vec<IoVec>) -> Self {
+		Self(SmallVec::from_vec(vec))
+	}
+}
+
+impl FromIterator<IoVec> for IoVecs {
+	fn from_iter<I: IntoIterator<Item = IoVec>>(iter: I) -> Self {
+		Self(SmallVec::from_iter(iter))
+	}
+}
+
 /// An I/O operation submitted to a [`Backend`].
 pub enum Op {
-	/// Reads into `buf` at `offset` (or at the descriptor's current position when `None`).
-	Read { offset: Option<u64>, buf: IoVec },
-	/// Writes from `buf` at `offset` (or at the descriptor's current position when `None`).
-	Write { offset: Option<u64>, buf: IoVec },
+	/// Reads into `bufs` in order at `offset` (or at the descriptor's current position when `None`).
+	Read { offset: Option<u64>, bufs: IoVecs },
+	/// Writes from `bufs` in order at `offset` (or at the descriptor's current position when `None`).
+	Write { offset: Option<u64>, bufs: IoVecs },
 	/// Flushes all modified data and metadata to disk (`fsync`).
 	Fsync,
 	/// Checks for deferred write-back errors without forcing data to disk.
@@ -70,10 +196,10 @@ pub enum Op {
 	/// Deallocates `len` bytes from `offset`, zeroing the range and keeping the
 	/// file's length.
 	Punch { offset: u64, len: u64 },
-	/// Receives into `buf`.
-	Recv { buf: IoVec },
-	/// Sends from `buf`.
-	Send { buf: IoVec },
+	/// Receives into `bufs` in order.
+	Recv { bufs: IoVecs },
+	/// Sends from `bufs` in order.
+	Send { bufs: IoVecs },
 	/// Accepts the next connection on a listening socket.
 	Accept,
 	/// Connects a socket to `addr`.
@@ -250,7 +376,7 @@ impl<T> Backend<T> {
 mod tests {
 	use assert2::assert;
 
-	use super::{Backend, BackendKind, Config};
+	use super::{Backend, BackendKind, Config, IoVec, IoVecs};
 
 	/// The default is the target's own completion mechanism: the ring where there
 	/// is one, IOCP on Windows, the portable backend on the other unix targets.
@@ -304,5 +430,71 @@ mod tests {
 	fn a_backend_is_send() {
 		fn assert_send<T: Send>() {}
 		assert_send::<Backend>();
+	}
+
+	#[test]
+	fn iovecs_normalize_in_place_and_stay_inline_up_to_four_segments() {
+		let mut empty = IoVecs::from([
+			IoVec {
+				ptr: std::ptr::dangling_mut(),
+				len: 0,
+			},
+			IoVec {
+				ptr: std::ptr::dangling_mut(),
+				len: 0,
+			},
+		]);
+		empty.normalize();
+		assert!(!empty.0.spilled());
+		assert!(empty.len() == 1);
+		assert!(empty[0].len == 0);
+
+		let mut inline = IoVecs::from([
+			IoVec {
+				ptr: std::ptr::dangling_mut(),
+				len: 0,
+			},
+			IoVec {
+				ptr: std::ptr::dangling_mut(),
+				len: 4,
+			},
+			IoVec {
+				ptr: std::ptr::dangling_mut(),
+				len: 8,
+			},
+		]);
+		inline.normalize();
+		assert!(!inline.0.spilled());
+		assert!(inline.len() == 2);
+		assert!(inline[0].len == 4 && inline[1].len == 8);
+
+		let mut over_iov: IoVecs = (0..(IoVecs::MAX_SEGMENTS + 50))
+			.map(|_| IoVec {
+				ptr: std::ptr::dangling_mut(),
+				len: 4,
+			})
+			.collect();
+		over_iov.normalize();
+		assert!(over_iov.len() == IoVecs::MAX_SEGMENTS);
+
+		let mut over_bytes = IoVecs::from([
+			IoVec {
+				ptr: std::ptr::dangling_mut(),
+				len: IoVecs::MAX_BYTES - 10,
+			},
+			IoVec {
+				ptr: std::ptr::dangling_mut(),
+				len: 32,
+			},
+			IoVec {
+				ptr: std::ptr::dangling_mut(),
+				len: 64,
+			},
+		]);
+		over_bytes.normalize();
+		assert!(!over_bytes.0.spilled());
+		assert!(over_bytes.len() == 2);
+		assert!(over_bytes[0].len == IoVecs::MAX_BYTES - 10);
+		assert!(over_bytes[1].len == 10);
 	}
 }

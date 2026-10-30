@@ -1,47 +1,16 @@
-//! What the completion-backend tests share.
+//! What the completion-async tests share.
 //!
 //! Which helpers a binary uses depends on which target's tests it builds —
 //! windows compiles the socket tests away — so the module as a whole opts out
 //! of the dead-code lint.
 #![allow(dead_code)]
 
-use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Once};
-use std::task::{Context, Poll, Wake, Waker};
-use std::thread::{self, Thread};
 
 use completion_async::{AsIoVec, IoVec};
-
-/// Runs a future to completion on this thread, woken by whoever completes it.
-///
-/// These tests drive their reactor on a thread of its own, so the crate's
-/// executor — which polls a reactor it owns — is not what can wait for them:
-/// this parks until the completion's waker unparks it.
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-	init_logging();
-
-	struct Unpark(Thread);
-
-	impl Wake for Unpark {
-		fn wake(self: Arc<Self>) {
-			self.0.unpark();
-		}
-	}
-
-	let waker = Waker::from(Arc::new(Unpark(thread::current())));
-	let mut context = Context::from_waker(&waker);
-	let mut future = pin!(future);
-	loop {
-		if let Poll::Ready(value) = future.as_mut().poll(&mut context) {
-			return value;
-		}
-		thread::park();
-	}
-}
 
 /// Installs the logger, filtered by `RUST_LOG`.
 ///
@@ -96,41 +65,6 @@ pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<std::fs::File> {
 	#[cfg(not(windows))]
 	{
 		std::fs::File::open(path)
-	}
-}
-
-/// Holds both of a socket's buffers to `bytes`, so a payload larger than them
-/// cannot all leave at once whatever the platform's default buffering is. A
-/// test that needs a send still in front of the kernel sets it on both ends,
-/// because either end's buffer would otherwise take the whole payload.
-pub(crate) fn cap_buffers(socket: &std::net::TcpStream, bytes: usize) {
-	#[cfg(unix)]
-	{
-		let _ = rustix::net::sockopt::set_socket_send_buffer_size(socket, bytes);
-		let _ = rustix::net::sockopt::set_socket_recv_buffer_size(socket, bytes);
-	}
-	#[cfg(windows)]
-	{
-		use std::mem::size_of;
-		use std::os::windows::io::AsRawSocket;
-		use windows_sys::Win32::Networking::WinSock::{
-			SO_RCVBUF, SO_SNDBUF, SOCKET, SOL_SOCKET, setsockopt,
-		};
-		let value = bytes as i32;
-		let socket = socket.as_raw_socket() as SOCKET;
-		for option in [SO_SNDBUF, SO_RCVBUF] {
-			// SAFETY: `value` is the `int` both options take, and its size is
-			// what the call is told to read.
-			unsafe {
-				setsockopt(
-					socket,
-					SOL_SOCKET,
-					option,
-					&value as *const i32 as *const u8,
-					size_of::<i32>() as i32,
-				);
-			}
-		}
 	}
 }
 

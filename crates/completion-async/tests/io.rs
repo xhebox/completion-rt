@@ -36,8 +36,7 @@ fn a_direct_open_asks_the_kernel_for_direct_io() {
 }
 
 /// A pipe is a stream, not a file: it has no offset to name, and its transfers
-/// move the descriptor's own position instead. The console's rotated output and
-/// its stdin are pipes.
+/// move the descriptor's own position instead.
 #[test]
 fn a_pipe_transfers_at_its_own_position() {
 	let (reader, writer) = Stream::pipe().unwrap();
@@ -327,4 +326,155 @@ fn a_punch_zeroes_the_range_and_keeps_the_length() {
 	assert!(&contents[..100] == &[0xab; 100][..]);
 	assert!(&contents[100..5100] == &[0; 5000][..]);
 	assert!(&contents[5100..] == &[0xab; 3 * 4096 - 5100][..]);
+}
+
+#[rstest::rstest]
+fn vectored_file_transfers_round_trip_across_segments_and_iov_max(
+	#[values(
+		completion_async::BackendKind::default(),
+		completion_async::BackendKind::Portable
+	)]
+	kind: completion_async::BackendKind,
+) {
+	let directory = common::tempdir("completion-vectored-file").unwrap();
+	let path = directory.path().join("data");
+	std::fs::write(&path, []).unwrap();
+
+	std::thread::spawn(move || {
+		completion_async::init(completion_async::Config {
+			backend: kind,
+			..completion_async::Config::default()
+		})
+		.unwrap();
+
+		let file = File::new(
+			OpenOptions::new()
+				.read(true)
+				.write(true)
+				.open(&path)
+				.unwrap(),
+		);
+
+		let w0 = Buffer::copy_from(b"hello");
+		let w_empty = Buffer::zeroed(0);
+		let w1 = Buffer::copy_from(b" ");
+		let w2 = Buffer::copy_from(b"vectored world!");
+		let moved = block_on(file.write_all_vectored_at([w0, w_empty, w1, w2], 64))
+			.unwrap()
+			.unwrap();
+		assert!(moved == 21);
+
+		let mut r0 = Buffer::zeroed(7);
+		let r_empty = Buffer::zeroed(0);
+		let mut r1 = Buffer::zeroed(5);
+		let mut r2 = Buffer::zeroed(9);
+		let read = block_on(
+			file.read_exact_vectored_at(vec![r0.clone(), r_empty, r1.clone(), r2.clone()], 64),
+		)
+		.unwrap()
+		.unwrap();
+		assert!(read == 21);
+		assert!(r0.get_mut().unwrap() == b"hello v");
+		assert!(r1.get_mut().unwrap() == b"ector");
+		assert!(r2.get_mut().unwrap() == b"ed world!");
+
+		// Short vectored read reports UnexpectedEof with exact prefix count.
+		let mut s0 = Buffer::zeroed(10);
+		let mut s1 = Buffer::zeroed(20);
+		let short = block_on(file.read_exact_vectored_at([s0.clone(), s1.clone()], 64)).unwrap();
+		assert!(let Err(error) = short);
+		assert!(error.done() == 21);
+		assert!(io::Error::try_from(error).unwrap().kind() == io::ErrorKind::UnexpectedEof);
+		assert!(s0.get_mut().unwrap() == b"hello vect");
+		assert!(&s1.get_mut().unwrap()[..11] == b"ored world!");
+
+		// Above IOV_MAX (1024 segments): loop completes cleanly without EINVAL.
+		let seg_count = 1100usize;
+		let expected: Vec<u8> = (0..seg_count).map(|i| (i % 251) as u8).collect();
+		let write_segs: Vec<Buffer> = expected
+			.iter()
+			.map(|&b| Buffer::copy_from(std::slice::from_ref(&b)))
+			.collect();
+		assert!(
+			block_on(file.write_all_vectored_at(write_segs, 4096))
+				.unwrap()
+				.unwrap()
+				== seg_count
+		);
+
+		let mut read_owners: Vec<Buffer> = (0..seg_count).map(|_| Buffer::zeroed(1)).collect();
+		let read_clones: Vec<Buffer> = read_owners.to_vec();
+		assert!(
+			block_on(file.read_exact_vectored_at(read_clones, 4096))
+				.unwrap()
+				.unwrap()
+				== seg_count
+		);
+		let actual: Vec<u8> = read_owners
+			.iter_mut()
+			.map(|b| b.get_mut().unwrap()[0])
+			.collect();
+		assert!(actual == expected);
+	})
+	.join()
+	.unwrap();
+}
+
+#[rstest::rstest]
+fn vectored_pipe_transfers_and_drop_keepalive_work(
+	#[values(
+		completion_async::BackendKind::default(),
+		completion_async::BackendKind::Portable
+	)]
+	kind: completion_async::BackendKind,
+) {
+	use std::task::Poll;
+	use std::time::Duration;
+
+	use completion_async::timeout;
+
+	std::thread::spawn(move || {
+		completion_async::init(completion_async::Config {
+			backend: kind,
+			..completion_async::Config::default()
+		})
+		.unwrap();
+
+		let (reader, writer) = Stream::pipe().unwrap();
+		block_on(writer.write_all_vectored([Buffer::copy_from(b"ab"), Buffer::copy_from(b"cde")]))
+			.unwrap()
+			.unwrap();
+
+		let (b0, live0) = common::tracked(3);
+		let (b1, live1) = common::tracked(5);
+		let c0 = b0.clone();
+		let c1 = b1.clone();
+		drop((b0, b1));
+
+		let mut read = Box::pin(reader.read_exact_vectored([c0, c1]));
+		block_on(async {
+			assert!(
+				std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await
+			);
+			timeout(Duration::from_millis(50)).await.unwrap();
+			assert!(
+				std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx).is_pending())).await
+			);
+		})
+		.unwrap();
+
+		drop(read);
+		if kind != completion_async::BackendKind::Portable {
+			assert!(live0.alive() && live1.alive());
+		}
+		block_on(writer.write_all(Buffer::copy_from(b"xyz")))
+			.unwrap()
+			.unwrap();
+		block_on(timeout(Duration::from_millis(50)))
+			.unwrap()
+			.unwrap();
+		assert!(!live0.alive() && !live1.alive());
+	})
+	.join()
+	.unwrap();
 }

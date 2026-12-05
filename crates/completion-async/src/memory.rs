@@ -18,6 +18,59 @@ pub unsafe trait AsIoVec: Send + 'static {
 	fn as_iovec(&self) -> IoVec;
 }
 
+/// Sequence of [`AsIoVec`] buffers for vectored I/O transfers.
+///
+/// # Safety
+/// Every item in the slice returned by [`AsIoVecs::as_iovecs`] must uphold
+/// [`AsIoVec`]'s contract — remaining valid at a stable address and writable by
+/// the kernel through `&self` — for as long as `self` is alive, even if `self`
+/// moves.
+pub unsafe trait AsIoVecs: Send + 'static {
+	type Item: AsIoVec;
+
+	fn as_iovecs(&self) -> &[Self::Item];
+}
+
+// SAFETY: moving `Vec<M>` keeps each `M` intact inside its heap allocation,
+// and each `M: AsIoVec` guarantees its `IoVec` remains valid across moves.
+unsafe impl<M: AsIoVec> AsIoVecs for Vec<M> {
+	type Item = M;
+
+	fn as_iovecs(&self) -> &[M] {
+		self.as_slice()
+	}
+}
+
+// SAFETY: moving `Box<[M]>` keeps each `M` intact inside its heap allocation.
+unsafe impl<M: AsIoVec> AsIoVecs for Box<[M]> {
+	type Item = M;
+
+	fn as_iovecs(&self) -> &[M] {
+		self
+	}
+}
+
+// SAFETY: `Arc<[M]>` shares an immutable slice of `M` whose backing memory
+// remains valid for as long as `self` is alive; `M: Sync` is required for
+// `Arc<[M]>` to be `Send`.
+unsafe impl<M: AsIoVec + Sync> AsIoVecs for Arc<[M]> {
+	type Item = M;
+
+	fn as_iovecs(&self) -> &[M] {
+		self
+	}
+}
+
+// SAFETY: moving `[M; N]` moves each `M`, and `M: AsIoVec` guarantees its
+// backing `IoVec` pointer remains at a stable address across moves of `M`.
+unsafe impl<M: AsIoVec, const N: usize> AsIoVecs for [M; N] {
+	type Item = M;
+
+	fn as_iovecs(&self) -> &[M] {
+		self.as_slice()
+	}
+}
+
 /// Bytes for I/O transfers.
 ///
 /// A `Buffer` implements [`AsIoVec`], and every operation takes its buffer by
@@ -134,10 +187,12 @@ impl From<Box<[u8]>> for Buffer {
 
 #[cfg(test)]
 mod tests {
+	use std::sync::Arc;
+
 	use assert2::assert;
 	use insta::assert_debug_snapshot;
 
-	use super::{AsIoVec, Buffer};
+	use super::{AsIoVec, AsIoVecs, Buffer};
 
 	#[test]
 	fn a_buffer_hands_out_its_bytes() {
@@ -217,5 +272,23 @@ mod tests {
 		drop(buffer);
 		let mut nested = nested;
 		assert!(nested.get_mut().unwrap() == b"56");
+	}
+
+	#[test]
+	fn vectored_containers_expose_their_slices() {
+		let a = Buffer::copy_from(b"ab");
+		let b = Buffer::copy_from(b"cde");
+
+		let arr = [a.clone(), b.clone()];
+		assert!(arr.as_iovecs().len() == 2);
+
+		let vec = vec![a.clone(), b.clone()];
+		assert!(vec.as_iovecs().len() == 2);
+
+		let boxed: Box<[Buffer]> = vec![a.clone(), b.clone()].into_boxed_slice();
+		assert!(boxed.as_iovecs().len() == 2);
+
+		let arc: Arc<[Buffer]> = Arc::from([a, b]);
+		assert!(arc.as_iovecs().len() == 2);
 	}
 }

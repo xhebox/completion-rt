@@ -4,51 +4,116 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use completion_backend::{AsDescriptor, BorrowedDescriptor, Error, IoVec, Op, Response};
+use completion_backend::{AsDescriptor, BorrowedDescriptor, Error, IoVec, IoVecs, Op, Response};
 
-use crate::memory::AsIoVec;
+use crate::memory::{AsIoVec, AsIoVecs};
 use crate::{Result, submit};
 
-/// Submits the single transfer `op` builds over `buffer`'s range.
-pub(crate) async fn transfer<D: AsDescriptor + 'static, M: AsIoVec>(
+/// Collects non-empty segments starting at byte offset `skip` across `items`,
+/// bounded to [`IoVecs::MAX_SEGMENTS`] segments and [`IoVecs::MAX_BYTES`] bytes
+/// so a multi-round transfer never scans or allocates past one call's limit.
+pub(crate) fn slices_from<M: AsIoVec>(items: &[M], mut skip: usize) -> IoVecs {
+	let mut out = IoVecs::new();
+	let mut remaining = IoVecs::MAX_BYTES;
+	for item in items {
+		if out.len() == IoVecs::MAX_SEGMENTS || remaining == 0 {
+			break;
+		}
+		let iov = item.as_iovec();
+		if iov.len == 0 {
+			continue;
+		}
+		if skip >= iov.len {
+			skip -= iov.len;
+			continue;
+		}
+		let len = (iov.len - skip).min(remaining);
+		// SAFETY: `skip < iov.len`, so the remaining range stays within `iov`.
+		out.push(IoVec {
+			ptr: unsafe { iov.ptr.add(skip) },
+			len,
+		});
+		skip = 0;
+		remaining -= len;
+	}
+	out
+}
+
+/// Collects all non-empty segments for a message-oriented (datagram) call,
+/// rejecting segment counts above [`IoVecs::MAX_SEGMENTS`] or byte sums above
+/// [`IoVecs::MAX_BYTES`] rather than truncating the message.
+pub(crate) fn datagram_slices<M: AsIoVec>(items: &[M]) -> Result<IoVecs> {
+	let mut out = IoVecs::new();
+	let mut total = 0usize;
+	for item in items {
+		let iov = item.as_iovec();
+		if iov.len == 0 {
+			continue;
+		}
+		if out.len() == IoVecs::MAX_SEGMENTS {
+			return Err(Error::from(io::Error::new(
+				io::ErrorKind::InvalidInput,
+				"vectored datagram transfer exceeds UIO_MAXIOV segments",
+			)));
+		}
+		total = total.saturating_add(iov.len);
+		if total > IoVecs::MAX_BYTES {
+			return Err(Error::from(io::Error::new(
+				io::ErrorKind::InvalidInput,
+				"vectored datagram transfer exceeds maximum byte count",
+			)));
+		}
+		out.push(iov);
+	}
+	Ok(out)
+}
+
+/// Submits a single transfer `op` builds over `bufs`. When `datagram` is set,
+/// segment counts and byte totals above one call's limit fail instead of
+/// truncating.
+pub(crate) async fn transfer<D: AsDescriptor + 'static, B: AsIoVecs>(
 	fd: D,
-	buffer: M,
-	op: impl FnOnce(IoVec) -> Op + Send,
+	bufs: B,
+	datagram: bool,
+	op: impl FnOnce(IoVecs) -> Op + Send,
 ) -> Result<usize> {
-	let op = op(buffer.as_iovec());
-	let (response, _fd, _memory) = submit(fd, op, buffer)?.await;
+	let slices = if datagram {
+		datagram_slices(bufs.as_iovecs())?
+	} else {
+		slices_from(bufs.as_iovecs(), 0)
+	};
+	let (response, _fd, _memory) = submit(fd, op(slices), bufs)?.await;
 	match response? {
 		Response::Count(bytes) => Ok(bytes),
 		other => unreachable!("a transfer reports a count, not {other:?}"),
 	}
 }
 
-async fn repeat<D: AsDescriptor + 'static, M: AsIoVec>(
+async fn repeat<D: AsDescriptor + 'static, B: AsIoVecs>(
 	fd: D,
-	buffer: M,
+	bufs: B,
 	short: fn() -> io::Error,
-	mut make_op: impl FnMut(usize, IoVec) -> Op + Send,
+	mut make_op: impl FnMut(usize, IoVecs) -> Op + Send,
 ) -> Result<usize> {
-	// The loop owns the one descriptor and buffer handle: each round moves them
+	// The loop owns the descriptor and buffer container: each round moves them
 	// into the round's entry, and the completion hands them back for the next.
 	// A round dropped in flight keeps them in its entry until the kernel finishes.
 	let mut fd = fd;
-	let mut buffer = buffer;
-	let whole = buffer.as_iovec();
+	let mut bufs = bufs;
+	let total: usize = bufs
+		.as_iovecs()
+		.iter()
+		.fold(0usize, |acc, item| acc.saturating_add(item.as_iovec().len));
 	let mut done = 0;
-	while done < whole.len {
-		// SAFETY: `done < whole.len`, so the rest of the range is in the buffer.
-		let remaining = IoVec {
-			ptr: unsafe { whole.ptr.add(done) },
-			len: whole.len - done,
-		};
-		let slot = submit(fd, make_op(done, remaining), buffer).map_err(|e| e.with_done(done))?;
-		let (response, returned_fd, returned_buf) = slot.await;
+	while done < total {
+		let remaining = slices_from(bufs.as_iovecs(), done);
+		let slot = submit(fd, make_op(done, remaining), bufs).map_err(|e| e.with_done(done))?;
+		let (response, returned_fd, returned_bufs) = slot.await;
 		match response.map_err(|e| e.with_done(done))? {
 			Response::Count(0) => return Err(Error::from(short()).with_done(done)),
 			Response::Count(bytes) => {
 				fd = returned_fd;
-				buffer = returned_buf;
+				bufs = returned_bufs;
 				done += bytes;
 			}
 			other => unreachable!("a transfer reports a count, not {other:?}"),
@@ -57,14 +122,14 @@ async fn repeat<D: AsDescriptor + 'static, M: AsIoVec>(
 	Ok(done)
 }
 
-pub(crate) async fn fill<D: AsDescriptor + 'static, M: AsIoVec>(
+pub(crate) async fn fill<D: AsDescriptor + 'static, B: AsIoVecs>(
 	fd: D,
-	buffer: M,
-	op: impl FnMut(usize, IoVec) -> Op + Send,
+	bufs: B,
+	op: impl FnMut(usize, IoVecs) -> Op + Send,
 ) -> Result<usize> {
 	repeat(
 		fd,
-		buffer,
+		bufs,
 		|| {
 			io::Error::new(
 				io::ErrorKind::UnexpectedEof,
@@ -76,14 +141,14 @@ pub(crate) async fn fill<D: AsDescriptor + 'static, M: AsIoVec>(
 	.await
 }
 
-pub(crate) async fn drain<D: AsDescriptor + 'static, M: AsIoVec>(
+pub(crate) async fn drain<D: AsDescriptor + 'static, B: AsIoVecs>(
 	fd: D,
-	buffer: M,
-	op: impl FnMut(usize, IoVec) -> Op + Send,
+	bufs: B,
+	op: impl FnMut(usize, IoVecs) -> Op + Send,
 ) -> Result<usize> {
 	repeat(
 		fd,
-		buffer,
+		bufs,
 		|| io::Error::new(io::ErrorKind::WriteZero, "a call moved nothing"),
 		op,
 	)
@@ -235,10 +300,7 @@ impl File {
 		buf: M,
 		offset: u64,
 	) -> impl Future<Output = Result<usize>> + 'static {
-		transfer(self.clone(), buf, move |iovec| Op::Read {
-			offset: Some(offset),
-			buf: iovec,
-		})
+		self.read_vectored_at([buf], offset)
 	}
 
 	/// Reads into `buf` starting at `offset` until the buffer is completely filled.
@@ -247,10 +309,7 @@ impl File {
 		buf: M,
 		offset: u64,
 	) -> impl Future<Output = Result<usize>> + 'static {
-		fill(self.clone(), buf, move |done, iovec| Op::Read {
-			offset: Some(offset + done as u64),
-			buf: iovec,
-		})
+		self.read_exact_vectored_at([buf], offset)
 	}
 
 	/// Performs a single write from `buf` at byte offset `offset`.
@@ -259,10 +318,7 @@ impl File {
 		buf: M,
 		offset: u64,
 	) -> impl Future<Output = Result<usize>> + 'static {
-		transfer(self.clone(), buf, move |iovec| Op::Write {
-			offset: Some(offset),
-			buf: iovec,
-		})
+		self.write_vectored_at([buf], offset)
 	}
 
 	/// Writes all bytes in `buf` starting at `offset`.
@@ -271,9 +327,62 @@ impl File {
 		buf: M,
 		offset: u64,
 	) -> impl Future<Output = Result<usize>> + 'static {
-		drain(self.clone(), buf, move |done, iovec| Op::Write {
+		self.write_all_vectored_at([buf], offset)
+	}
+
+	/// Performs a single vectored read into `bufs` starting at byte offset `offset`.
+	///
+	/// Like [`File::read_at`], a single call may return a short byte count (for
+	/// example on Windows, where Win32 file handles transfer one segment per
+	/// call); use [`File::read_exact_vectored_at`] to fill every buffer.
+	pub fn read_vectored_at<B: AsIoVecs>(
+		&self,
+		bufs: B,
+		offset: u64,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		transfer(self.clone(), bufs, false, move |bufs| Op::Read {
+			offset: Some(offset),
+			bufs,
+		})
+	}
+
+	/// Reads into `bufs` starting at `offset` until every buffer is completely filled.
+	pub fn read_exact_vectored_at<B: AsIoVecs>(
+		&self,
+		bufs: B,
+		offset: u64,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		fill(self.clone(), bufs, move |done, bufs| Op::Read {
 			offset: Some(offset + done as u64),
-			buf: iovec,
+			bufs,
+		})
+	}
+
+	/// Performs a single vectored write from `bufs` starting at byte offset `offset`.
+	///
+	/// Like [`File::write_at`], a single call may return a short byte count (for
+	/// example on Windows, where Win32 file handles transfer one segment per
+	/// call); use [`File::write_all_vectored_at`] to write every buffer.
+	pub fn write_vectored_at<B: AsIoVecs>(
+		&self,
+		bufs: B,
+		offset: u64,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		transfer(self.clone(), bufs, false, move |bufs| Op::Write {
+			offset: Some(offset),
+			bufs,
+		})
+	}
+
+	/// Writes all bytes across `bufs` starting at `offset`.
+	pub fn write_all_vectored_at<B: AsIoVecs>(
+		&self,
+		bufs: B,
+		offset: u64,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		drain(self.clone(), bufs, move |done, bufs| Op::Write {
+			offset: Some(offset + done as u64),
+			bufs,
 		})
 	}
 

@@ -12,14 +12,14 @@
 //!
 //! | Resource | Operations |
 //! |---|---|
-//! | [`File`] | `read_at`, `read_exact_at`, `write_at`, `write_all_at`, `sync`, `flush`, `allocate`, `punch` |
-//! | [`Stream`] (pipes and byte streams) | `pipe`, `read`, `read_exact`, `write`, `write_all`, `readable`, `writable` |
-//! | [`StreamSocket`] (stream sockets) | `recv`, `recv_exact`, `send`, `send_all`, `shutdown`, `take_error`, `hangup`, `readable`, `writable` |
-//! | [`DatagramSocket`] (datagram sockets) | `recv`, `send`, `take_error`, `readable`, `writable` |
+//! | [`File`] | `read_at`, `read_exact_at`, `read_vectored_at`, `read_exact_vectored_at`, `write_at`, `write_all_at`, `write_vectored_at`, `write_all_vectored_at`, `sync`, `flush`, `allocate`, `punch` |
+//! | [`Stream`] (pipes and byte streams) | `pipe`, `read`, `read_exact`, `read_vectored`, `read_exact_vectored`, `write`, `write_all`, `write_vectored`, `write_all_vectored`, `readable`, `writable` |
+//! | [`StreamSocket`] (stream sockets) | `recv`, `recv_exact`, `recv_vectored`, `recv_exact_vectored`, `send`, `send_all`, `send_vectored`, `send_all_vectored`, `shutdown`, `take_error`, `hangup`, `readable`, `writable` |
+//! | [`DatagramSocket`] (datagram sockets) | `recv`, `recv_vectored`, `send`, `send_vectored`, `take_error`, `readable`, `writable` |
 //! | [`Listener`] (listening sockets) | `accept` |
 //!
 //! A single call may transfer fewer bytes than requested and returns the byte
-//! count; `_exact` and `_all` repeat until the [`AsIoVec`] is full.
+//! count; `_exact` and `_all` repeat until the [`AsIoVec`] or [`AsIoVecs`] is full.
 //!
 //! Each handle is built from a standard resource (`impl Into<std::fs::File>`,
 //! `impl Into<OwnedDescriptor>`, `impl Into<OwnedSocket>`), is cheap to clone,
@@ -65,12 +65,12 @@ use std::task::{Context, Poll};
 #[cfg(feature = "compat")]
 pub use compat::PollSocket;
 pub use completion_backend::{
-	AsDescriptor, BackendKind, BorrowedDescriptor, Config, Error, ErrorKind, IoVec, Op,
+	AsDescriptor, BackendKind, BorrowedDescriptor, Config, Error, ErrorKind, IoVec, IoVecs, Op,
 	OwnedDescriptor, OwnedSocket, Response, Result,
 };
 pub use executor::{block_on, init, spawn, timeout, yield_now};
 pub use io::{File, OpenOptions};
-pub use memory::{AsIoVec, Buffer};
+pub use memory::{AsIoVec, AsIoVecs, Buffer};
 pub use net::{DatagramSocket, Listener, Stream, StreamSocket, ToSockAddr};
 pub use reactor::init_reactor;
 

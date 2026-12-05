@@ -1,8 +1,4 @@
 //! Socket operations through the handles, driven by the executor.
-//!
-//! The operations that need the reactor polled by hand — an accept whose landed
-//! result is never taken, the origin a submission reports — live with the low
-//! crate, whose tests reach the reactor directly.
 mod common;
 
 use assert2::assert;
@@ -616,4 +612,84 @@ fn a_dropped_in_flight_recv_is_cancelled_and_never_written() {
 		.unwrap()
 		.unwrap();
 	assert!(buf.get_mut().unwrap().to_vec() == [0u8; 8]);
+}
+
+#[rstest::rstest]
+fn vectored_stream_and_datagram_sockets_scatter_and_gather(
+	#[values(
+		completion_async::BackendKind::default(),
+		completion_async::BackendKind::Portable
+	)]
+	kind: completion_async::BackendKind,
+) {
+	use std::net::UdpSocket;
+
+	std::thread::spawn(move || {
+		completion_async::init(completion_async::Config {
+			backend: kind,
+			..completion_async::Config::default()
+		})
+		.unwrap();
+
+		// StreamSocket: multi-segment send_all_vectored -> recv_exact_vectored.
+		let (client, server) = pair();
+		let tx = StreamSocket::new(client);
+		let rx = StreamSocket::new(server);
+
+		let sent = block_on(tx.send_all_vectored([
+			Buffer::copy_from(b"hdr:"),
+			Buffer::zeroed(0),
+			Buffer::copy_from(b"payload-body"),
+		]))
+		.unwrap()
+		.unwrap();
+		assert!(sent == 16);
+
+		let mut g0 = Buffer::zeroed(6);
+		let mut g1 = Buffer::zeroed(10);
+		let got = block_on(rx.recv_exact_vectored([g0.clone(), g1.clone()]))
+			.unwrap()
+			.unwrap();
+		assert!(got == 16);
+		assert!(g0.get_mut().unwrap() == b"hdr:pa");
+		assert!(g1.get_mut().unwrap() == b"yload-body");
+
+		// DatagramSocket: send_vectored coalesces segments into a single UDP datagram.
+		let u1 = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let u2 = UdpSocket::bind("127.0.0.1:0").unwrap();
+		u1.connect(u2.local_addr().unwrap()).unwrap();
+		u2.connect(u1.local_addr().unwrap()).unwrap();
+		let dtx = DatagramSocket::new(u1);
+		let drx = DatagramSocket::new(u2);
+
+		let dsent = block_on(dtx.send_vectored([
+			Buffer::copy_from(&[0xaa, 0xbb]),
+			Buffer::copy_from(b"packet"),
+		]))
+		.unwrap()
+		.unwrap();
+		assert!(dsent == 8);
+
+		let mut dhdr = Buffer::zeroed(2);
+		let mut dbody = Buffer::zeroed(6);
+		let dgot = block_on(drx.recv_vectored([dhdr.clone(), dbody.clone()]))
+			.unwrap()
+			.unwrap();
+		assert!(dgot == 8);
+		assert!(dhdr.get_mut().unwrap() == &[0xaa, 0xbb]);
+		assert!(dbody.get_mut().unwrap() == b"packet");
+
+		// DatagramSocket rejects > UIO_MAXIOV non-empty segments rather than
+		// silently sending a truncated datagram.
+		let too_many: Vec<Buffer> = (0..(completion_async::IoVecs::MAX_SEGMENTS + 1))
+			.map(|_| Buffer::copy_from(b"x"))
+			.collect();
+		let over_send = block_on(dtx.send_vectored(too_many)).unwrap();
+		assert!(let Err(error) = over_send);
+		assert!(
+			std::io::Error::try_from(error).unwrap().kind() == std::io::ErrorKind::InvalidInput
+		);
+	})
+	.join()
+	.unwrap();
 }

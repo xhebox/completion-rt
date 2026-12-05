@@ -8,10 +8,6 @@
 //!
 //! The free functions — `block_on`, `spawn` — run on the thread's default
 //! executor, which each test thread gets fresh.
-//!
-//! What a drop does — cancel the operation and detach it, without waiting for
-//! the backend to let go of the caller's memory — is a reactor concern the
-//! async layer cannot reach: its tests live in the low crate.
 
 mod common;
 
@@ -164,14 +160,6 @@ fn a_woken_task_does_not_poll_the_root_future() {
 	);
 }
 
-/// kibotos notifies the reactor right after spawning a task, so a freshly
-/// spawned task runs even when nothing else stirs the loop. That notify is
-/// redundant: `spawn` raises the executor's own wake, and the loop has to carry
-/// it into the pass that follows while the root future stays pending. Reading
-/// the wake without running the task — consuming it below the top of the loop —
-/// leaves the reactor parked with a runnable task in hand. Nothing raises a
-/// second notification here, so a lost wake parks forever and the run is watched
-/// by a deadline.
 #[test]
 fn a_busy_task_does_not_starve_file_io_or_timers() {
 	let stop = Arc::new(AtomicBool::new(false));
@@ -444,8 +432,6 @@ fn a_timeout_fires_at_its_deadline() {
 	assert!(elapsed < Duration::from_secs(1), "the timeout fired late");
 }
 
-/// A timer armed on a task does not hold up a nearer one: the wait is for the
-/// nearer deadline, not the far one.
 #[test]
 fn a_task_can_spawn_a_child_and_await_it() {
 	let parent = spawn(async {

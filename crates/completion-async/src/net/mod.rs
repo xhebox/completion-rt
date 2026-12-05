@@ -11,7 +11,7 @@ use completion_backend::{
 use socket2::SockAddr;
 
 use crate::io::{drain, fill, transfer};
-use crate::memory::AsIoVec;
+use crate::memory::{AsIoVec, AsIoVecs};
 use crate::{Result, submit};
 
 // ---------------------------------------------------------------------------
@@ -52,33 +52,73 @@ impl Stream {
 
 	/// Performs a single read into `buf`.
 	pub fn read<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		transfer(self.clone(), buf, move |iovec| Op::Read {
-			offset: None,
-			buf: iovec,
-		})
+		self.read_vectored([buf])
 	}
 
 	/// Reads into `buf` until it is completely filled.
 	pub fn read_exact<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		fill(self.clone(), buf, |_done, iovec| Op::Read {
-			offset: None,
-			buf: iovec,
-		})
+		self.read_exact_vectored([buf])
 	}
 
 	/// Performs a single write from `buf`.
 	pub fn write<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		transfer(self.clone(), buf, move |iovec| Op::Write {
-			offset: None,
-			buf: iovec,
-		})
+		self.write_vectored([buf])
 	}
 
 	/// Writes all bytes in `buf`, across one or more calls.
 	pub fn write_all<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		drain(self.clone(), buf, |_done, iovec| Op::Write {
+		self.write_all_vectored([buf])
+	}
+
+	/// Performs a single vectored read into `bufs`.
+	///
+	/// Like [`Stream::read`], a single call may return a short byte count (for
+	/// example on Windows pipe handles, which transfer one segment per call);
+	/// use [`Stream::read_exact_vectored`] to fill every buffer.
+	pub fn read_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		transfer(self.clone(), bufs, false, |bufs| Op::Read {
 			offset: None,
-			buf: iovec,
+			bufs,
+		})
+	}
+
+	/// Reads into `bufs` until every buffer is completely filled.
+	pub fn read_exact_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		fill(self.clone(), bufs, |_done, bufs| Op::Read {
+			offset: None,
+			bufs,
+		})
+	}
+
+	/// Performs a single vectored write from `bufs`.
+	///
+	/// Like [`Stream::write`], a single call may return a short byte count (for
+	/// example on Windows pipe handles, which transfer one segment per call);
+	/// use [`Stream::write_all_vectored`] to write every buffer.
+	pub fn write_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		transfer(self.clone(), bufs, false, |bufs| Op::Write {
+			offset: None,
+			bufs,
+		})
+	}
+
+	/// Writes all bytes across `bufs`, in one or more calls.
+	pub fn write_all_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		drain(self.clone(), bufs, |_done, bufs| Op::Write {
+			offset: None,
+			bufs,
 		})
 	}
 
@@ -162,22 +202,54 @@ impl StreamSocket {
 
 	/// Performs a single receive into `buf`.
 	pub fn recv<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		transfer(self.clone(), buf, move |iovec| Op::Recv { buf: iovec })
+		self.recv_vectored([buf])
 	}
 
 	/// Receives into `buf` until it is completely filled.
 	pub fn recv_exact<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		fill(self.clone(), buf, |_done, iovec| Op::Recv { buf: iovec })
+		self.recv_exact_vectored([buf])
 	}
 
 	/// Performs a single send from `buf`.
 	pub fn send<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		transfer(self.clone(), buf, move |iovec| Op::Send { buf: iovec })
+		self.send_vectored([buf])
 	}
 
 	/// Sends all bytes in `buf` across one or more calls.
 	pub fn send_all<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		drain(self.clone(), buf, |_done, iovec| Op::Send { buf: iovec })
+		self.send_all_vectored([buf])
+	}
+
+	/// Performs a single vectored receive into `bufs`.
+	pub fn recv_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		transfer(self.clone(), bufs, false, |bufs| Op::Recv { bufs })
+	}
+
+	/// Receives into `bufs` until every buffer is completely filled.
+	pub fn recv_exact_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		fill(self.clone(), bufs, |_done, bufs| Op::Recv { bufs })
+	}
+
+	/// Performs a single vectored send from `bufs`.
+	pub fn send_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		transfer(self.clone(), bufs, false, |bufs| Op::Send { bufs })
+	}
+
+	/// Sends all bytes across `bufs` in one or more calls.
+	pub fn send_all_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		drain(self.clone(), bufs, |_done, bufs| Op::Send { bufs })
 	}
 
 	/// Shuts down the read, write, or both halves of the stream.
@@ -270,12 +342,34 @@ impl DatagramSocket {
 
 	/// Performs a single receive into `buf`.
 	pub fn recv<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		transfer(self.clone(), buf, move |iovec| Op::Recv { buf: iovec })
+		self.recv_vectored([buf])
 	}
 
 	/// Performs a single send from `buf`.
 	pub fn send<M: AsIoVec>(&self, buf: M) -> impl Future<Output = Result<usize>> + 'static {
-		transfer(self.clone(), buf, move |iovec| Op::Send { buf: iovec })
+		self.send_vectored([buf])
+	}
+
+	/// Performs a single vectored receive into `bufs`.
+	///
+	/// Fails with [`io::ErrorKind::InvalidInput`] if `bufs` contains more than
+	/// [`IoVecs::MAX_SEGMENTS`](crate::IoVecs::MAX_SEGMENTS) non-empty segments.
+	pub fn recv_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		transfer(self.clone(), bufs, true, |bufs| Op::Recv { bufs })
+	}
+
+	/// Performs a single vectored send from `bufs`.
+	///
+	/// Fails with [`io::ErrorKind::InvalidInput`] if `bufs` contains more than
+	/// [`IoVecs::MAX_SEGMENTS`](crate::IoVecs::MAX_SEGMENTS) non-empty segments.
+	pub fn send_vectored<B: AsIoVecs>(
+		&self,
+		bufs: B,
+	) -> impl Future<Output = Result<usize>> + 'static {
+		transfer(self.clone(), bufs, true, |bufs| Op::Send { bufs })
 	}
 
 	/// Retrieves and clears the socket's pending error (`SO_ERROR`).

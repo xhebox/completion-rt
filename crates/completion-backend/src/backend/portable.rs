@@ -26,7 +26,7 @@ use slotmap::{DefaultKey, Key, KeyData, SlotMap};
 use smallvec::SmallVec;
 use socket2::{SockAddr, SockRef};
 
-use super::{Config, Driver, IoVec, Op, Response, Waker, WakerInner};
+use super::{Config, Driver, IoVec, IoVecs, Op, Response, Waker, WakerInner};
 use crate::desc::{BorrowedDescriptor, OwnedSocket};
 use crate::error::{Error, Result};
 
@@ -50,12 +50,6 @@ enum Direction {
 
 const EVENTS: usize = 64;
 
-/// The most bytes one call names: the calls take a signed length, and a unix
-/// that refuses a length above `ssize_t` would fail the whole transfer. The
-/// kernel caps a single call at its own limit anyway, so a longer buffer moves
-/// what fits and reports a short count, which the exact wrappers repeat.
-const MAX_TRANSFER: usize = i32::MAX as usize;
-
 /// Where a platform runs a byte transfer, which only its descriptor decides.
 enum Transfer {
 	/// On the pool, as a file call: a regular file has no readiness to wait on.
@@ -74,15 +68,42 @@ enum SyncFlush {
 	Inline,
 }
 
-/// The file call the pool makes for an operation.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Kind {
-	Read,
-	Write,
+/// File operation executed on the blocking pool (or inline for non-file sync/flush).
+pub(super) enum FileOp {
+	Read { offset: Option<u64>, bufs: IoVecs },
+	Write { offset: Option<u64>, bufs: IoVecs },
 	Fsync,
 	Flush,
 	Allocate { offset: u64, len: u64 },
 	Punch { offset: u64, len: u64 },
+}
+
+/// Readiness-gated operation waiting on the poller.
+#[cfg_attr(test, derive(Debug))]
+enum WatchOp {
+	Read(IoVecs),
+	Write(IoVecs),
+	Recv(IoVecs),
+	Send(IoVecs),
+	Accept,
+	Connect,
+	Readable,
+	Writable,
+	Hangup,
+}
+
+impl WatchOp {
+	fn direction(&self) -> Direction {
+		match self {
+			WatchOp::Read(_) | WatchOp::Recv(_) | WatchOp::Accept | WatchOp::Readable => {
+				Direction::Readable
+			}
+			WatchOp::Write(_) | WatchOp::Send(_) | WatchOp::Connect | WatchOp::Writable => {
+				Direction::Writable
+			}
+			WatchOp::Hangup => Direction::Hangup,
+		}
+	}
 }
 
 enum Progress {
@@ -210,11 +231,7 @@ enum Active<T> {
 	/// Waiting for the poller to report its descriptor ready.
 	Waiting {
 		fd: sys::Raw,
-		op: Op,
-		/// The range of the operation's span, resolved when it was submitted: every
-		/// call this backend makes outside the pool transfers through one buffer.
-		/// `None` for an operation that transfers nothing.
-		buffer: Option<IoVec>,
+		op: WatchOp,
 		/// The caller's data, handed back with the completion.
 		data: T,
 	},
@@ -373,13 +390,13 @@ impl<T> Portable<T> {
 	/// registered, and a level-triggered poller reports it again.
 	fn run_ready(&mut self, key: DefaultKey) -> io::Result<()> {
 		let (fd, direction, outcome) = {
-			let Some(Active::Waiting { fd, op, buffer, .. }) = self.active.get_mut(key) else {
+			let Some(Active::Waiting { fd, op, .. }) = self.active.get_mut(key) else {
 				// Gone, or the report the first pass has already answered.
 				return Ok(());
 			};
 			let fd = *fd;
-			let direction = direction(op);
-			let outcome = run_watched(op, fd, *buffer);
+			let direction = op.direction();
+			let outcome = run_watched(op, fd);
 			(fd, direction, outcome)
 		};
 		let landed = match outcome {
@@ -399,14 +416,9 @@ impl<T> Portable<T> {
 
 	/// Files an operation waiting for the poller to report its descriptor ready,
 	/// and registers it.
-	fn wait(&mut self, fd: sys::Raw, op: Op, buffer: Option<IoVec>, data: T) -> Result<u64> {
-		let direction = direction(&op);
-		let key = self.active.insert(Active::Waiting {
-			fd,
-			op,
-			buffer,
-			data,
-		});
+	fn wait(&mut self, fd: sys::Raw, op: WatchOp, data: T) -> Result<u64> {
+		let direction = op.direction();
+		let key = self.active.insert(Active::Waiting { fd, op, data });
 		if let Err(error) = self.watch(fd, direction, key) {
 			// The poller never took the operation, so it never was: the key goes
 			// back out with it.
@@ -430,18 +442,8 @@ impl<T> Portable<T> {
 		Ok(id)
 	}
 
-	fn submit_pool(
-		&mut self,
-		fd: sys::Raw,
-		fdoff: u64,
-		kind: Kind,
-		buffer: Option<IoVec>,
-		data: T,
-	) -> Result<u64> {
-		if matches!(kind, Kind::Read | Kind::Write) && buffer.is_none() {
-			return self.answer(Ok(Response::Count(0)), data);
-		}
-		let task = unblock(move || sys::run_file(fd, fdoff, kind, buffer));
+	fn submit_pool(&mut self, fd: sys::Raw, op: FileOp, data: T) -> Result<u64> {
+		let task = unblock(move || sys::run_file(fd, &op));
 		let key = self.active.insert(Active::Pool { task, data });
 		Ok(key.data().as_ffi())
 	}
@@ -513,10 +515,10 @@ impl<T> Driver<T> for Portable<T> {
 		let Some(Active::Waiting { .. }) = self.active.get(key) else {
 			return;
 		};
-		let Some(Active::Waiting { fd, op, data, .. }) = self.active.remove(key) else {
+		let Some(Active::Waiting { fd, op, data }) = self.active.remove(key) else {
 			unreachable!("the operation waiting on the poller has no job");
 		};
-		drop(self.unwatch(fd, direction(&op), key));
+		drop(self.unwatch(fd, op.direction(), key));
 		self.done.push((id, data, Err(Error::cancelled())));
 	}
 
@@ -577,55 +579,59 @@ impl<T> Portable<T> {
 	fn submit_op(&mut self, fd: BorrowedDescriptor<'_>, op: Op, data: T) -> Result<u64> {
 		let raw = sys::raw(fd);
 		match op {
-			Op::Read { offset, buf } => match sys::transfer(raw) {
-				Transfer::Pool => {
-					self.submit_pool(raw, offset.unwrap_or(0), Kind::Read, Some(buf), data)
+			Op::Read { offset, mut bufs } => {
+				bufs.normalize();
+				match sys::transfer(raw) {
+					Transfer::Pool => self.submit_pool(raw, FileOp::Read { offset, bufs }, data),
+					Transfer::Watch => self.wait(raw, WatchOp::Read(bufs), data),
 				}
-				Transfer::Watch => self.wait(raw, Op::Read { offset, buf }, Some(buf), data),
-			},
-			Op::Write { offset, buf } => match sys::transfer(raw) {
-				Transfer::Pool => {
-					self.submit_pool(raw, offset.unwrap_or(0), Kind::Write, Some(buf), data)
+			}
+			Op::Write { offset, mut bufs } => {
+				bufs.normalize();
+				match sys::transfer(raw) {
+					Transfer::Pool => self.submit_pool(raw, FileOp::Write { offset, bufs }, data),
+					Transfer::Watch => self.wait(raw, WatchOp::Write(bufs), data),
 				}
-				Transfer::Watch => self.wait(raw, Op::Write { offset, buf }, Some(buf), data),
-			},
+			}
 			Op::Fsync => match sys::sync_flush(raw)? {
-				SyncFlush::Pool => self.submit_pool(raw, 0, Kind::Fsync, None, data),
+				SyncFlush::Pool => self.submit_pool(raw, FileOp::Fsync, data),
 				// A descriptor that is no regular file cannot be synced by the
 				// pool: the call is made here, on the reactor thread.
 				#[cfg(unix)]
 				SyncFlush::Inline => self.answer(
-					sys::run_file(raw, 0, Kind::Fsync, None).map_err(Error::from),
+					sys::run_file(raw, &FileOp::Fsync).map_err(Error::from),
 					data,
 				),
 			},
 			Op::Flush => match sys::sync_flush(raw)? {
-				SyncFlush::Pool => self.submit_pool(raw, 0, Kind::Flush, None, data),
+				SyncFlush::Pool => self.submit_pool(raw, FileOp::Flush, data),
 				#[cfg(unix)]
 				SyncFlush::Inline => self.answer(
-					sys::run_file(raw, 0, Kind::Flush, None).map_err(Error::from),
+					sys::run_file(raw, &FileOp::Flush).map_err(Error::from),
 					data,
 				),
 			},
 			Op::Allocate { offset, len } => {
 				sys::reservable(raw)?;
-				self.submit_pool(raw, 0, Kind::Allocate { offset, len }, None, data)
+				self.submit_pool(raw, FileOp::Allocate { offset, len }, data)
 			}
 			Op::Punch { offset, len } => {
 				sys::reservable(raw)?;
-				self.submit_pool(raw, 0, Kind::Punch { offset, len }, None, data)
+				self.submit_pool(raw, FileOp::Punch { offset, len }, data)
 			}
-			Op::Recv { buf } => {
+			Op::Recv { mut bufs } => {
 				sys::pollable(raw)?;
-				self.wait(raw, Op::Recv { buf }, Some(buf), data)
+				bufs.normalize();
+				self.wait(raw, WatchOp::Recv(bufs), data)
 			}
-			Op::Send { buf } => {
+			Op::Send { mut bufs } => {
 				sys::pollable(raw)?;
-				self.wait(raw, Op::Send { buf }, Some(buf), data)
+				bufs.normalize();
+				self.wait(raw, WatchOp::Send(bufs), data)
 			}
 			Op::Accept => {
 				sys::pollable(raw)?;
-				self.wait(raw, Op::Accept, None, data)
+				self.wait(raw, WatchOp::Accept, data)
 			}
 			Op::Connect { addr } => {
 				sys::pollable(raw)?;
@@ -634,65 +640,41 @@ impl<T> Portable<T> {
 				// connected at once needs no wait, and one still connecting — or
 				// failed — is this operation's completion.
 				match initiate(raw, &addr) {
-					Ok(Handshake::InFlight) => self.wait(raw, Op::Connect { addr }, None, data),
+					Ok(Handshake::InFlight) => self.wait(raw, WatchOp::Connect, data),
 					Ok(Handshake::Connected) => self.answer(Ok(Response::Done), data),
 					Err(error) => self.answer(Err(Error::from(error)), data),
 				}
 			}
 			Op::Readable => {
 				sys::waitable(raw)?;
-				self.wait(raw, Op::Readable, None, data)
+				self.wait(raw, WatchOp::Readable, data)
 			}
 			Op::Writable => {
 				sys::waitable(raw)?;
-				self.wait(raw, Op::Writable, None, data)
+				self.wait(raw, WatchOp::Writable, data)
 			}
 			Op::Hangup => {
 				sys::hangup(raw)?;
-				self.wait(raw, Op::Hangup, None, data)
+				self.wait(raw, WatchOp::Hangup, data)
 			}
 		}
 	}
 }
 
-/// The direction the poller has to report ready for a waiting operation.
-fn direction(op: &Op) -> Direction {
+/// Makes the call the poller's report permits.
+fn run_watched(op: &WatchOp, fd: sys::Raw) -> io::Result<Progress> {
 	match op {
-		Op::Read { .. } | Op::Recv { .. } | Op::Accept | Op::Readable => Direction::Readable,
-		Op::Write { .. } | Op::Send { .. } | Op::Writable | Op::Connect { .. } => {
-			Direction::Writable
-		}
-		Op::Hangup => Direction::Hangup,
-		_ => unreachable!("only a socket call and a readiness wait reach the poller"),
-	}
-}
-
-/// Makes the call the poller's report permits, through `buffer` — the one buffer
-/// the operation transfers through, resolved when it was submitted.
-fn run_watched(op: &Op, fd: sys::Raw, buffer: Option<IoVec>) -> io::Result<Progress> {
-	match op {
-		Op::Read { .. } => sys::read(fd, buffer),
-		Op::Write { .. } => sys::write(fd, buffer),
-		Op::Recv { .. } => recv(fd, buffer),
-		Op::Send { .. } => send(fd, buffer),
-		Op::Accept => accept(fd),
-		Op::Connect { .. } => connect(fd),
+		WatchOp::Read(bufs) => sys::read(fd, bufs),
+		WatchOp::Write(bufs) => sys::write(fd, bufs),
+		WatchOp::Recv(bufs) => sys::recv(fd, bufs),
+		WatchOp::Send(bufs) => sys::send(fd, bufs),
+		WatchOp::Accept => accept(fd),
+		WatchOp::Connect => connect(fd),
 		// A wait for readiness is answered by the poller itself.
-		Op::Readable | Op::Writable | Op::Hangup => Ok(Progress::Done(Response::Done)),
-		_ => unreachable!("only a socket call and a readiness wait reach the poller"),
+		WatchOp::Readable | WatchOp::Writable | WatchOp::Hangup => {
+			Ok(Progress::Done(Response::Done))
+		}
 	}
-}
-
-/// The one buffer a socket call transfers through, or the error for a call that
-/// was given none.
-fn one_buffer(buffer: Option<IoVec>) -> io::Result<(*mut u8, usize)> {
-	let Some(buf) = buffer else {
-		return Err(io::Error::new(
-			io::ErrorKind::Unsupported,
-			"a socket transfer needs exactly one buffer",
-		));
-	};
-	Ok((buf.ptr, buf.len.min(MAX_TRANSFER)))
 }
 
 /// A socket call's outcome, with `None` for one that would block.
@@ -711,19 +693,6 @@ fn counted(result: io::Result<usize>) -> io::Result<Progress> {
 		Some(moved) => Progress::Done(Response::Count(moved)),
 		None => Progress::Blocked,
 	})
-}
-
-/// Receives into the one buffer `buffer` names, on the socket the reactor
-/// holds open.
-fn recv(fd: sys::Raw, buffer: Option<IoVec>) -> io::Result<Progress> {
-	let (ptr, len) = one_buffer(buffer)?;
-	sys::recv(fd, ptr, len)
-}
-
-/// Sends the one buffer `buffer` names, on the socket the reactor holds open.
-fn send(fd: sys::Raw, buffer: Option<IoVec>) -> io::Result<Progress> {
-	let (ptr, len) = one_buffer(buffer)?;
-	sys::send(fd, ptr, len)
 }
 
 /// Accepts the connection the poller reported ready. The response owns the
@@ -783,8 +752,8 @@ mod tests {
 	use smallvec::SmallVec;
 
 	use super::{
-		Config, Direction, IoVec, MAX_TRANSFER, Op, Portable, Progress, Response, Source, counted,
-		direction, event_key, one_buffer, source, sys,
+		Config, Direction, IoVecs, Portable, Progress, Response, Source, WatchOp, counted,
+		event_key, source, sys,
 	};
 
 	#[test]
@@ -842,28 +811,21 @@ mod tests {
 	}
 
 	#[rstest]
-	#[case::readable(Op::Readable, Direction::Readable)]
-	#[case::accept(Op::Accept, Direction::Readable)]
-	#[case::recv(Op::Recv { buf: IoVec { ptr: std::ptr::null_mut(), len: 0 } }, Direction::Readable)]
-	#[case::writable(Op::Writable, Direction::Writable)]
-	#[case::send(Op::Send { buf: IoVec { ptr: std::ptr::null_mut(), len: 0 } }, Direction::Writable)]
-	#[case::hangup(Op::Hangup, Direction::Hangup)]
-	fn direction_classifies_poller_operations(#[case] op: Op, #[case] expected: Direction) {
-		assert!(direction(&op) == expected);
+	#[case::readable(WatchOp::Readable, Direction::Readable)]
+	#[case::accept(WatchOp::Accept, Direction::Readable)]
+	#[case::read(WatchOp::Read(IoVecs::new()), Direction::Readable)]
+	#[case::recv(WatchOp::Recv(IoVecs::new()), Direction::Readable)]
+	#[case::writable(WatchOp::Writable, Direction::Writable)]
+	#[case::connect(WatchOp::Connect, Direction::Writable)]
+	#[case::write(WatchOp::Write(IoVecs::new()), Direction::Writable)]
+	#[case::send(WatchOp::Send(IoVecs::new()), Direction::Writable)]
+	#[case::hangup(WatchOp::Hangup, Direction::Hangup)]
+	fn direction_classifies_poller_operations(#[case] op: WatchOp, #[case] expected: Direction) {
+		assert!(op.direction() == expected);
 	}
 
 	#[test]
-	fn one_buffer_and_counted_handle_limits_and_would_block() {
-		assert!(let Err(error) = one_buffer(None));
-		assert!(error.kind() == io::ErrorKind::Unsupported);
-
-		let (_, len) = one_buffer(Some(IoVec {
-			ptr: std::ptr::dangling_mut(),
-			len: usize::MAX,
-		}))
-		.unwrap();
-		assert!(len == MAX_TRANSFER);
-
+	fn counted_handles_would_block_and_byte_counts() {
 		assert!(let Ok(Progress::Blocked) = counted(Err(io::ErrorKind::WouldBlock.into())));
 		assert!(let Ok(Progress::Done(Response::Count(16))) = counted(Ok(16)));
 	}

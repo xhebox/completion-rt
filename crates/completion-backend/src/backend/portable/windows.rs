@@ -9,10 +9,11 @@ use std::os::windows::io::{AsRawHandle, AsRawSocket, BorrowedHandle, BorrowedSoc
 
 use polling::os::iocp::PollerIocpExt;
 use polling::{Event as Ready, PollMode, Poller};
+use smallvec::SmallVec;
 use socket2::SockRef;
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING, GetLastError, HANDLE};
 use windows_sys::Win32::Networking::WinSock::{
-	SOCKET, SOCKET_ERROR, WSAGetLastError, recv as winsock_recv, send as winsock_send,
+	SOCKET, SOCKET_ERROR, WSABUF, WSAGetLastError, WSARecv, WSASend,
 };
 use windows_sys::Win32::Storage::FileSystem::{
 	FILE_ALLOCATION_INFO, FILE_END_OF_FILE_INFO, FileAllocationInfo, FileEndOfFileInfo,
@@ -21,7 +22,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_ZERO_DATA};
 
-use super::{IoVec, Kind, MAX_TRANSFER, Progress, SyncFlush, Transfer, counted};
+use super::{FileOp, IoVec, Progress, SyncFlush, Transfer, counted};
 use crate::backend::Response;
 use crate::desc::BorrowedDescriptor;
 
@@ -177,15 +178,10 @@ pub(super) fn delete(poller: &Poller, raw: Raw) -> io::Result<()> {
 }
 
 /// Runs a file call on the pool.
-pub(super) fn run_file(
-	raw: Raw,
-	fdoff: u64,
-	kind: Kind,
-	buffer: Option<IoVec>,
-) -> io::Result<Response> {
+pub(super) fn run_file(raw: Raw, op: &FileOp) -> io::Result<Response> {
 	let handle = raw.handle()?;
-	match kind {
-		Kind::Fsync => {
+	match op {
+		FileOp::Fsync => {
 			// SAFETY: a plain Win32 call on a handle the reactor holds until the job lands.
 			if unsafe { FlushFileBuffers(handle) } == 0 {
 				return Err(io::Error::last_os_error());
@@ -193,16 +189,15 @@ pub(super) fn run_file(
 			Ok(Response::Done)
 		}
 		// A flush waits for nothing: the writes the handle took are the file's.
-		Kind::Flush => Ok(Response::Done),
-		Kind::Allocate { offset, len } => allocate(handle, offset, len).map(|()| Response::Done),
-		Kind::Punch { offset, len } => punch(handle, offset, len).map(|()| Response::Done),
-		Kind::Read | Kind::Write => {
-			let Some(buffer) = buffer else {
-				return Ok(Response::Count(0));
-			};
-			let (ptr, len) = (buffer.ptr, buffer.len.min(MAX_TRANSFER));
-			let read = matches!(kind, Kind::Read);
-			match positioned(handle, fdoff, ptr, len as u32, read) {
+		FileOp::Flush => Ok(Response::Done),
+		FileOp::Allocate { offset, len } => {
+			allocate(handle, *offset, *len).map(|()| Response::Done)
+		}
+		FileOp::Punch { offset, len } => punch(handle, *offset, *len).map(|()| Response::Done),
+		FileOp::Read { offset, bufs } | FileOp::Write { offset, bufs } => {
+			let buf = bufs[0];
+			let read = matches!(op, FileOp::Read { .. });
+			match positioned(handle, offset.unwrap_or(0), buf.ptr, buf.len as u32, read) {
 				Ok(moved) => Ok(Response::Count(moved)),
 				// A read beginning at or past the end of the file moves
 				// nothing, as a unix file reports too.
@@ -215,50 +210,67 @@ pub(super) fn run_file(
 	}
 }
 
-/// Reads into the one buffer `buffer` names, on a socket the poller reported
-/// readable.
-pub(super) fn read(raw: Raw, buffer: Option<IoVec>) -> io::Result<Progress> {
-	let Some(buffer) = buffer else {
-		return Ok(Progress::Done(Response::Count(0)));
-	};
-	recv(raw, buffer.ptr, buffer.len.min(MAX_TRANSFER))
+/// Reads into `bufs`, on a socket the poller reported readable.
+pub(super) fn read(raw: Raw, bufs: &[IoVec]) -> io::Result<Progress> {
+	recv(raw, bufs)
 }
 
-/// Writes from the one buffer `buffer` names, on a socket the poller reported
-/// writable.
-pub(super) fn write(raw: Raw, buffer: Option<IoVec>) -> io::Result<Progress> {
-	let Some(buffer) = buffer else {
-		return Ok(Progress::Done(Response::Count(0)));
-	};
-	send(raw, buffer.ptr, buffer.len.min(MAX_TRANSFER))
+/// Writes from `bufs`, on a socket the poller reported writable.
+pub(super) fn write(raw: Raw, bufs: &[IoVec]) -> io::Result<Progress> {
+	send(raw, bufs)
 }
 
-/// Receives into `ptr..ptr + len` on a watched socket.
-pub(super) fn recv(raw: Raw, ptr: *mut u8, len: usize) -> io::Result<Progress> {
+/// Receives into `bufs` on a watched socket.
+pub(super) fn recv(raw: Raw, bufs: &[IoVec]) -> io::Result<Progress> {
+	socket_transfer(raw, bufs, false)
+}
+
+/// Sends from `bufs` on a watched socket.
+pub(super) fn send(raw: Raw, bufs: &[IoVec]) -> io::Result<Progress> {
+	socket_transfer(raw, bufs, true)
+}
+
+fn socket_transfer(raw: Raw, bufs: &[IoVec], send: bool) -> io::Result<Progress> {
 	let source = borrow(raw)?;
-	// SAFETY: the reactor holds the memory behind `ptr` until the operation
-	// lands; the call copies through the raw pointer without forming a Rust
-	// reference.
-	let moved = unsafe { winsock_recv(source.as_raw_socket() as SOCKET, ptr, len as i32, 0) };
-	counted(socket_count(moved))
-}
-
-/// Sends from `ptr..ptr + len` on a watched socket.
-pub(super) fn send(raw: Raw, ptr: *mut u8, len: usize) -> io::Result<Progress> {
-	let source = borrow(raw)?;
-	// SAFETY: the reactor holds the memory behind `ptr` until the operation
-	// lands; the call reads through the raw pointer without forming a Rust
-	// reference.
-	let moved = unsafe { winsock_send(source.as_raw_socket() as SOCKET, ptr, len as i32, 0) };
-	counted(socket_count(moved))
-}
-
-fn socket_count(result: i32) -> io::Result<usize> {
-	if result == SOCKET_ERROR {
+	let wsabufs: SmallVec<[WSABUF; 8]> = bufs
+		.iter()
+		.map(|buf| WSABUF {
+			len: buf.len as u32,
+			buf: buf.ptr,
+		})
+		.collect();
+	let mut moved: u32 = 0;
+	let mut flags: u32 = 0;
+	// SAFETY: `wsabufs` outlives the non-overlapped Winsock call, and the
+	// reactor holds the underlying byte buffers alive.
+	let rc = unsafe {
+		if send {
+			WSASend(
+				source.as_raw_socket() as SOCKET,
+				wsabufs.as_ptr(),
+				wsabufs.len() as u32,
+				&mut moved,
+				0,
+				std::ptr::null_mut(),
+				None,
+			)
+		} else {
+			WSARecv(
+				source.as_raw_socket() as SOCKET,
+				wsabufs.as_ptr(),
+				wsabufs.len() as u32,
+				&mut moved,
+				&mut flags,
+				std::ptr::null_mut(),
+				None,
+			)
+		}
+	};
+	counted(if rc == SOCKET_ERROR {
 		Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
 	} else {
-		Ok(result as usize)
-	}
+		Ok(moved as usize)
+	})
 }
 
 /// One positional read or write, through an `OVERLAPPED` that names `fdoff`.
